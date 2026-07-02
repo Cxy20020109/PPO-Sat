@@ -1,106 +1,157 @@
-import os
 import ast
 import csv
+import os
+
+# 强化学习环境依赖
 import gymnasium as gym
 import gymnasium.spaces as spaces
 import numpy as np
 
 
 class MD1JointEnv(gym.Env):
-    
-    def __init__(self, render_mode=None, num_queue=8, num_llm=10):
-        
-        self.num_queue = num_queue    # 队列（用户请求类型）数量
-        self.time_slot = 600          # 时隙 600s
-        self.lambda_low = 15          # 时隙内请求到达率 λ 最小 15
-        self.lambda_high = 25         # 时隙内请求到达率 λ 最大 25
-        self.Fc_low = 10 * 1024       # 边缘服务器计算能力最小 10T FLOPS
-        self.Fc_high = 15 * 1024      # 边缘服务器计算能力最大 20T FLOPS
-        self.R_rl_low = 5            # 基站-边缘服务器无线带宽最小 10Mbps
-        self.R_rl_high = 10          # 无线带宽最大 20Mbps
-        self.min_partition = 0.0     # 请求卸载比例最小 0（全部本地执行）
-        self.max_partition = 1.0     # 请求卸载比例最大 1（全部卸载到边缘）
 
-        # 边缘服务器与 LLM 数量（必须先定义，后面很多状态依赖它们的维度）
-        self.num_server = 1          # 边缘服务器数量（后续可扩展）
-        self.num_llm = num_llm       # 可部署的 LLM 模型数量
+    metadata = {"render_modes": []}
 
-        # 1) 服务器外存/显存容量（示例值，可根据论文再调整）
-        self.server_mem = np.array([100.0] * self.num_server, dtype=np.float32)   # 例子：100 GB 外存
+    def __init__(self, render_mode=None, num_queue=8, num_llm=10, num_server=3):
+        self.render_mode = render_mode
+        self.num_queue = int(num_queue)
+        self.num_llm = int(num_llm)
+        self.num_server = int(num_server)
 
-        # 2) 服务器工作负载上限（比如每个时隙最大 tokens 或请求数）
-        self.server_workload_cap = np.array([1e5] * self.num_server, dtype=np.float32)
+        self.time_slot = 600 #请求时间片
+        self.lambda_low = 15 #请求到达率下限
+        self.lambda_high = 25 #请求到达率上限
+        self.request_cap = float(self.lambda_high) #用于归一化
 
-        # 3) 用户满意度下限（之后你可以从文件里读具体值）
-        self.satisfaction_min = 0.8  # 例子：希望平均满意度 >= 0.8
+        #无线传输subsystem的传输速率范围，单位为Mbps，用于计算传输时延
+        self.R_rl_low = 5.0
+        self.R_rl_high = 10.0
+        self.R_wireless = self.R_rl_high
+        self.server_link_factor = np.linspace(
+            0.75, 1.25, self.num_server, dtype=np.float32
+        )
+        self.server_transmission_rate = np.zeros(self.num_server, dtype=np.float32)
 
-        # D_mem^t: 各边缘服务器当前可用于保存数据的外存（按服务器维度）
-        self.D_mem = np.zeros(self.num_server, dtype=np.float32)
-        # D_in^t: 各边缘服务器用来保存 LLM 的显存（按服务器维度）
-        self.D_in = np.zeros(self.num_server, dtype=np.float32)
-        # R_ready^t: 各基站用户请求队列（按基站 / 业务队列维度）
-        self.R_ready = np.zeros(self.num_queue, dtype=np.float32)
-        # W_load^t: 各边缘服务器上 LLM 的累积 token 计算负载（聚合到服务器维度）
-        self.W_load = np.zeros(self.num_server, dtype=np.float32)
-        # L_t: 二维向量，用于表示服务器中的 LLM 部署情况，形状为[num_server, num_llm]
-        self.L = np.zeros((self.num_server, self.num_llm), dtype=np.float32)
+        # 服务器的内存容量和工作负载容量，每台服务器有160GB数据内存容量，
+        # 100GB LLM内存容量，120000个token的工作负载容量
+        self.server_data_mem_cap = np.array([160.0] * self.num_server, dtype=np.float32)
+        self.server_llm_mem_cap = np.array([100.0] * self.num_server, dtype=np.float32)
+        self.server_workload_cap = np.array([120000.0] * self.num_server, dtype=np.float32)
+        self.server_peak_compute = np.array([2.5e11] * self.num_server, dtype=np.float32)
+        self.server_mem_bandwidth = np.array([9.0e10] * self.num_server, dtype=np.float32)
+        self.workload_decay = 0.25 #历史负载衰减系数，每个新时隙开始的时候负载保留25%
+        self.time_index = 0
 
-        # 基础用户请求类型信息[最大容忍时延 tau_max(秒), 平均请求数据量(Mb，对应 W_ij^input/W_ij^output),
-        #  所需计算量(GFLOPS，用来近似一次请求在边缘侧的计算开销)]
-        # 这里给出一组可调的占位参数，你可以根据论文中的具体实验表格再精细修改：
-        #   1 写作类      2 角色扮演类   3 推理类       4 数学类
-        #   5 编程类      6 提取类       7 STEM 类      8 人文科学类
-        base_task_info = [
-            [0.8, 1.2, 20],  # 写作：文本较长，容忍时延略大，计算量中等
-            [0.8, 1.0, 22],  # 角色扮演：对话较长，计算量中等偏上
-            [0.6, 0.6, 35],  # 推理：文本适中，但推理计算更重
-            [0.7, 0.5, 40],  # 数学：文本较短，推理/公式计算较重
-            [0.5, 0.4, 32],  # 编程：代码长度中等，分析/生成计算中等偏上
-            [0.3, 0.25, 12], # 提取：文本较短，计算和时延要求都较小
-            [0.6, 0.7, 38],  # STEM：内容复杂，文本和计算均较高
-            [0.6, 0.8, 28],  # 人文科学：文本较长，计算量中等
+        self.n_max = 4096.0
+        self.alpha1 = 24.0
+        self.alpha2 = 4.0
+        self.beta1 = 4.0
+        self.beta2 = 2.0
+        self.beta3 = 4.0
+        self.memory_access_lambda = 2.0
+        self.attention_bytes = 2.0
+        self.llm_max_concurrency = 8.0
+        self.queue_safety_cap = 0.95
+
+        # 用户请求类型定义
+        self.task_names = [
+            "writing",
+            "role_play",
+            "reasoning",
+            "math",
+            "coding",
+            "extraction",
+            "stem",
+            "humanities",
         ]
-        # 用户请求参数自定义
-        self.task_info = [[0.0, 0.0, 0.0] for _ in range(self.num_queue)]
-        for i in range(self.num_queue):
-            if i < len(base_task_info):
-                self.task_info[i] = base_task_info[i]
-            else:
-                self.task_info[i] = base_task_info[-1]
-
-        self.average_delay = 0.0    #总延时
-        self.average_count = 0.0    #总时间步
-
-        self.state = None
-
-        # 观测的上下限
-        ob_high = np.array(
-            [
-                *([self.lambda_high] * self.num_queue),
-                self.R_rl_high,
-                self.Fc_high,
-                *([1.0] * self.num_server),  # D_mem / server_mem_cap
-                *([1.0] * self.num_server),  # D_in  / server_in_cap
-                *([1.0] * self.num_server),  # W_load / server_workload_cap
+        # 每种请求类型的参数定义，包括最大时延、数据大小、输入token数和输出token数
+        base_task_info = [
+            [1.2, 1.2, 700.0, 500.0],
+            [1.5, 1.0, 900.0, 700.0],
+            [1.0, 0.6, 1200.0, 400.0],
+            [0.9, 0.5, 700.0, 300.0],
+            [1.4, 0.4, 1400.0, 800.0],
+            [0.5, 0.25, 600.0, 120.0],
+            [1.1, 0.7, 1100.0, 350.0],
+            [1.2, 0.8, 900.0, 500.0],
+        ]
+        # ？？？？？
+        if self.num_queue <= len(base_task_info):
+            self.task_info = np.array(base_task_info[: self.num_queue], dtype=np.float32)
+            self.task_names = self.task_names[: self.num_queue]
+        else:
+            extra = [base_task_info[-1] for _ in range(self.num_queue - len(base_task_info))]
+            self.task_info = np.array(base_task_info + extra, dtype=np.float32)
+            self.task_names = self.task_names + [
+                f"task_{i}" for i in range(len(base_task_info), self.num_queue)
             ]
-        )
-        ob_low  = np.array(
-            [
-                *([self.lambda_low] * self.num_queue),
-                self.R_rl_low,
-                self.Fc_low,
-                *([0.0] * self.num_server),
-                *([0.0] * self.num_server),
-                *([0.0] * self.num_server),
-            ]
-        )
-        self.observation_space = spaces.Box(low=ob_low, high=ob_high, dtype=np.float32)
+        # 分别取出最大时延、数据大小、输入输出token数和总token需求，方便后续使用
+        self.base_tau_max = self.task_info[:, 0].copy()
+        self.base_task_data_size = self.task_info[:, 1].copy()
+        self.base_task_input_tokens = self.task_info[:, 2].copy()
+        self.base_task_output_tokens = self.task_info[:, 3].copy()
+        self.tau_max = self.base_tau_max.copy()
+        self.task_data_size = self.base_task_data_size.copy()
+        self.task_input_tokens = self.base_task_input_tokens.copy()
+        self.task_output_tokens = self.base_task_output_tokens.copy()
+        self.task_token_demand = self.task_input_tokens + self.task_output_tokens
+        self.data_size_jitter = 0.35
+        self.input_token_jitter = 0.40
+        self.output_token_jitter = 0.45
+        self.tolerance_jitter = 0.25
 
-        # 动作空间：对每个请求类型同时选择“边缘服务器 index + LLM index”
-        # 为兼容 PPO 连续动作，这里使用长度为 2*num_queue 的连续向量：
-        #   action[2*k]   ∈ [0,1] -> 第 k 类请求选择的边缘服务器索引
-        #   action[2*k+1] ∈ [0,1] -> 第 k 类请求选择的 LLM 模型索引
-        # 在 step() 中会将其离散化到 [0, num_server-1] / [0, num_llm-1]
+        # 这里定义LLM参数，包括内存需求、处理速度、质量和价格等
+        self.llm_names = [f"llm_{i}" for i in range(self.num_llm)]
+        self.llm_mem_demand = np.zeros(self.num_llm, dtype=np.float32)
+        self.llm_speed = np.ones(self.num_llm, dtype=np.float32)
+        self.llm_quality = np.zeros((self.num_llm, self.num_queue), dtype=np.float32)
+        self.llm_price = np.zeros((self.num_llm, self.num_queue), dtype=np.float32)
+        self.llm_hidden_size = np.full(self.num_llm, 4096.0, dtype=np.float32)
+        self.llm_num_layers = np.full(self.num_llm, 32.0, dtype=np.float32)
+        self.llm_num_attention_heads = np.full(self.num_llm, 32.0, dtype=np.float32)
+        self.llm_vocab_size = np.full(self.num_llm, 32000.0, dtype=np.float32)
+        self._load_llm_parameters()
+
+        # 动态状态变量的初始化，包括每种请求的数量、无线传输速率、服务器资源可用情况、服务器负载和LLM部署状态等
+        self.R_ready = np.zeros(self.num_queue, dtype=np.float32)
+        self.server_data_mem_available = self.server_data_mem_cap.copy()
+        self.server_llm_mem_available = self.server_llm_mem_cap.copy()
+        self.server_workload = np.zeros(self.num_server, dtype=np.float32)
+        self.L = np.zeros((self.num_server, self.num_llm), dtype=np.float32)
+        self.llm_last_used = np.zeros((self.num_server, self.num_llm), dtype=np.float32)
+
+        self.average_count = 0.0
+        self.average_delay = 0.0
+        self.last_server_choice = np.zeros(self.num_queue, dtype=np.int32)
+        self.last_llm_choice = np.zeros(self.num_queue, dtype=np.int32)
+
+        # 状态空间定义：包括每种请求的数量、无线传输速率、服务器资源可用情况、服务器负载、
+        # LLM部署状态和LLM参数等
+        self.obs_dim = (
+            self.num_queue
+            + 1
+            + self.num_server
+            + self.num_queue
+            + self.num_queue
+            + self.num_queue
+            + self.num_queue
+            + self.num_server
+            + self.num_server
+            + self.num_server
+            + self.num_server * self.num_llm
+            + self.num_llm
+            + self.num_llm
+            + self.num_llm
+            + self.num_llm
+        )
+        # PPO能看到的状态空间
+        self.observation_space = spaces.Box(
+            low=0.0,
+            high=1.0,
+            shape=(self.obs_dim,),
+            dtype=np.float32,
+        )
+        # PPO能看到的动作空间
         self.action_space = spaces.Box(
             low=0.0,
             high=1.0,
@@ -108,456 +159,487 @@ class MD1JointEnv(gym.Env):
             dtype=np.float32,
         )
 
-        # ========= LLM 特征参数（对应论文 1.2 节 Li 的各个分量） =========
- 
-        # ARC_i: 模型架构类型/标识
-        self.llm_arc = np.zeros(self.num_llm, dtype=np.float32)
-        # H_i: 隐层数或深度
-        self.llm_hidden_layers = np.zeros(self.num_llm, dtype=np.float32)
-        # N_trans^i: Transformer 层的数目
-        self.llm_n_trans = np.zeros(self.num_llm, dtype=np.float32)
-        # a_i: 注意力头数等结构参数
-        self.llm_head_num = np.zeros(self.num_llm, dtype=np.float32)
-        # V_i^d: 模型维度 / 参数规模
-        self.llm_model_dim = np.zeros(self.num_llm, dtype=np.float32)
-        # M_i: 可处理的任务类别数或能力指标
-        self.llm_task_capacity = np.zeros(self.num_llm, dtype=np.float32)
-        # ACC_i: 精度或响应质量指标（向量形式，稍后根据 csv 维度初始化）
-        self.llm_acc = None
-        # p_i^model: 模型初始价格系数
-        self.llm_price_model = np.zeros(self.num_llm, dtype=np.float32)
-        # c_i: 成本系数
-        self.llm_cost_coeff = np.zeros(self.num_llm, dtype=np.float32)
-        # V_i^{Dmem}: 显存占用或内存需求（例如 FP16 显存大小）
-        self.llm_mem_demand = np.zeros(self.num_llm, dtype=np.float32)
-        # R_i^{Ntrans}: 处理 token 的速率 / 计算能力近似指标
-        self.llm_token_rate = np.zeros(self.num_llm, dtype=np.float32)
-        # K_i^{max}: 最大并发请求数
-        self.llm_max_concurrent = np.zeros(self.num_llm, dtype=np.float32)
-
-        # ========= 3. 从数据集读取实际 LLM 参数 =========
-        # 模型参数文件路径：项目根目录下 dataset/model_param.csv
-        try:
-            # __file__ 通常为 .../gym-md1/gym_md1/envs/md1_joint_env.py
-            # 向上四级目录，得到整个项目根目录
-            project_root = os.path.dirname(
-                os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-            )
-            csv_path = os.path.join(project_root, "dataset", "model_param.csv")
-            print("[MD1JointEnv] CSV path:", csv_path, "exists=", os.path.exists(csv_path))
-
-            if not os.path.exists(csv_path):
-                raise FileNotFoundError(f"model_param.csv not found at {csv_path}")
-
-            with open(csv_path, "r", encoding="utf-8", newline="") as f:
-                reader = csv.DictReader(f)
-                rows = list(reader)
-
-            num_loaded = min(self.num_llm, len(rows))
-
-            # 保存模型名称，便于调试
-            self.llm_names = [rows[i]["model"] for i in range(num_loaded)]
-
-            # architectures 映射为简单的整数 id
-            arc_index = {}
-            for i in range(num_loaded):
-                row = rows[i]
-
-                arc = str(row["architectures"])
-                if arc not in arc_index:
-                    arc_index[arc] = float(len(arc_index) + 1)
-                self.llm_arc[i] = arc_index[arc]
-
-                # num_hidden_layers 作为隐层/Transformer 深度
-                self.llm_hidden_layers[i] = float(row["num_hidden_layers"])
-                self.llm_n_trans[i] = float(row["num_hidden_layers"])
-
-                # 注意力头数
-                self.llm_head_num[i] = float(row["num_attention_heads"])
-
-                # hidden_size 作为模型维度 V_i^d
-                self.llm_model_dim[i] = float(row["hidden_size"])
-
-                # memory_fp16_gb 作为显存/内存需求 V_i^{Dmem}
-                if "memory_fp16_gb" in row:
-                    self.llm_mem_demand[i] = float(row["memory_fp16_gb"])
-
-                # intermediate_size 近似表征计算量/吞吐能力，用作 R_i^{Ntrans}
-                self.llm_token_rate[i] = float(row["intermediate_size"])
-
-                # llm_acc 是一个字符串形式的列表，例如 "[8,9,7,...]"
-                acc_raw = row.get("llm_acc", "").strip()
-                if acc_raw:
-                    try:
-                        acc_list = ast.literal_eval(acc_raw)
-                        acc_arr = np.array(acc_list, dtype=np.float32)
-
-                        # 首次解析时，根据维度初始化 llm_acc 矩阵
-                        if self.llm_acc is None:
-                            acc_dim = acc_arr.shape[0]
-                            self.llm_acc = np.zeros((self.num_llm, acc_dim), dtype=np.float32)
-
-                        self.llm_acc[i, : acc_arr.shape[0]] = acc_arr
-                    except Exception as e:
-                        print("[MD1JointEnv] Failed to parse llm_acc for model", self.llm_names[i], "error:", e)
-
-                # 其它未在 csv 中出现的量（价格系数、并发数等）暂时保持默认值，
-                # 后续可根据实验需要单独设置或由外部配置文件提供。
-        except Exception as e:
-            print("[MD1JointEnv] Failed to load LLM parameters from CSV:", e)
-
-        # 如果没有成功从 csv 初始化 llm_acc，则给一个退化的一维零向量占位
-        if self.llm_acc is None:
-            self.llm_acc = np.zeros((self.num_llm, 1), dtype=np.float32)
+        self.state = None
 
     def reset(self, seed=None, options=None):
-        # 初始化随机数生成器
+        # 在每个episode开始时，环境会被重置到初始状态。这里我们重新采样用户请求数量和无线传输速率，
         super().reset(seed=seed)
-        # 1) 网络侧状态：每个 episode 开始时重新采样到达率和无线/算力参数
-        base_high = np.array(
-            [
-                *([self.lambda_high] * self.num_queue),
-                self.R_rl_high,
-                self.Fc_high,
-            ],
-            dtype=np.float32,
-        )
-        base_low = np.array(
-            [
-                *([self.lambda_low] * self.num_queue),
-                self.R_rl_low,
-                self.Fc_low,
-            ],
-            dtype=np.float32,
-        )
-        # base_state 基础网络侧状态
-        base_state = self.np_random.uniform(
-            low=base_low, high=base_high, size=(self.num_queue + 2,)
-        )
-        # 到达率取整，保持与原环境一致
-        base_state[0 : self.num_queue] = np.round(base_state[0 : self.num_queue])
+        self.R_ready = self._sample_requests()
+        self._sample_request_profile()
+        # 随机产生每类请求的数量，范围在lambda_low和lambda_high之间，模拟不同的负载情况
+        self.R_wireless = float(self.np_random.uniform(self.R_rl_low, self.R_rl_high))
+        self._update_server_transmission_rates()
 
-        # 2) LLM 部署相关状态在每个 episode 开始时清零
-        self.D_mem[:] = 0.0
-        self.D_in[:] = 0.0
-        self.R_ready[:] = 0.0
-        self.W_load[:] = 0.0
+        # 随机生成当前无线带宽
+        self.server_data_mem_available = self.server_data_mem_cap.copy()
+        self.server_llm_mem_available = self.server_llm_mem_cap.copy()
+        self.server_workload[:] = 0.0
         self.L[:, :] = 0.0
-
-        # 服务器侧 LLM 部署状态（归一化后放入观测，这里初始全 0）
-        tail_state = np.zeros(3 * self.num_server, dtype=np.float32)
-        self.state = np.concatenate([base_state, tail_state], axis=0)
+        self.llm_last_used[:, :] = 0.0
+        self.time_index = 0
 
         self.average_count = 0.0
         self.average_delay = 0.0
-        return np.array(self.state, dtype=np.float32), {}
+        self.last_server_choice[:] = 0
+        self.last_llm_choice[:] = 0
 
+        self.state = self._build_observation()
+        return self.state.copy(), {}
+
+    # 在每个时间步，环境会根据智能体的动作更新状态并计算奖励。
+    # 智能体的动作是一个长度为num_queue*2的向量，
     def step(self, action):
-        # 当前状态中的到达率和无线/算力参数
-        lambda_t = [self.state[i] for i in range(self.num_queue)]
-        R_wireless = self.state[self.num_queue]
-        Fc = self.state[self.num_queue + 1]
+        action = np.asarray(action, dtype=np.float32).reshape(-1)
+        if action.size != self.num_queue * 2:
+            raise ValueError(
+                f"Expected action size {self.num_queue * 2}, got {action.size}."
+            )
 
-        # === 1. 解析动作：为每类请求选择 (server, llm) ===
-        action = np.clip(np.array(action, dtype=np.float32), 0.0, 0.999999)
-        action = action.reshape(self.num_queue, 2)
-        server_idx = (action[:, 0] * self.num_server).astype(int)
-        llm_idx = (action[:, 1] * self.num_llm).astype(int)
-
-        # 记录最新的服务器/LLM 选择，便于调试或后续统计
+        server_idx, llm_idx = self._decode_action(action)
         self.last_server_choice = server_idx
         self.last_llm_choice = llm_idx
 
-        # === 用户请求全部卸载到服务器端实现 ===
-        x_t = np.ones(self.num_queue, dtype=np.float32)
+        self.time_index += 1
+        self.server_workload *= self.workload_decay
+        data_used = np.zeros(self.num_server, dtype=np.float32)
 
-        # === 3. 计算在“汇聚边缘算力 Fc”下的基准时延 ===
-        fc = self.resource_allocation(x_t)
-        base_delays = self.compute_delay(x_t, fc)  # 每类请求的基准总时延
+        total_requests = float(np.sum(self.R_ready))
+        if total_requests <= 0:
+            total_requests = 1.0
 
-        # === 4. 根据所选 LLM 的处理速率，对基准时延做加权调整 ===
-        delays = self._compute_llm_adjusted_delays(base_delays, llm_idx)
+        weighted_delay = 0.0
+        weighted_quality = 0.0
+        weighted_cost = 0.0
+        experience_sum = 0.0
+        failed_requests = 0.0
+        late_requests = 0.0
+        deployment_count = 0.0
+        deployment_cost = 0.0
+        eviction_count = 0.0
+        memory_violation = 0.0
 
-        # 总时延
-        D_t = self.compute_total_time(delays)
-        self.compute_average(D_t)
+        for task_id in range(self.num_queue):
+            req_count = float(self.R_ready[task_id])
+            if req_count <= 0:
+                continue
 
-        # === 5. 计算约束违约量：内存 / 负载 / 时延 / 满意度 ===
-        (
-            mem_violation,
-            work_violation,
-            delay_violation,
-            avg_satisfaction,
-            sat_violation,
-        ) = self._compute_constraint_violations(lambda_t, server_idx, llm_idx, delays)
+            server = int(server_idx[task_id])
+            llm = int(llm_idx[task_id])
 
-        # === 6. 奖励：总时延 + 四类约束的软惩罚 ===
-        alpha_d = 1.0
-        alpha_m = 10.0
-        alpha_w = 10.0
-        alpha_l = 10.0
-        alpha_s = 10.0
+            deployed, deploy_cost, evicted, violation = self._ensure_llm_deployed(
+                server, llm
+            )
+            deployment_cost += deploy_cost
+            eviction_count += evicted
+            memory_violation += violation
+            if not deployed:
+                failed_requests += req_count
+                continue
+            if deploy_cost > 0.0:
+                deployment_count += 1.0
+            self.llm_last_used[server, llm] = float(self.time_index)
 
-        reward = -(
-            alpha_d * D_t
-            + alpha_m * mem_violation
-            + alpha_w * work_violation
-            + alpha_l * delay_violation
-            + alpha_s * sat_violation
+            data_used[server] += req_count * float(self.task_data_size[task_id])
+            token_load = req_count * float(self.task_token_demand[task_id])
+            self.server_workload[server] += token_load
+
+            delay = self._estimate_delay(task_id, server, llm)
+            quality = float(self.llm_quality[llm, task_id])
+            price = float(self.llm_price[llm, task_id])
+            delay_score = max(0.0, 1.0 - delay / max(float(self.tau_max[task_id]), 1e-6))
+            experience = quality * delay_score
+
+            weighted_delay += req_count * delay
+            weighted_quality += req_count * quality
+            weighted_cost += req_count * price
+            experience_sum += req_count * experience
+
+            if delay > float(self.tau_max[task_id]):
+                late_requests += req_count
+
+        self.server_data_mem_available = np.maximum(
+            self.server_data_mem_cap - data_used, 0.0
+        )
+        data_memory_violation = float(
+            np.sum(np.maximum(data_used - self.server_data_mem_cap, 0.0))
+        )
+        memory_violation += data_memory_violation
+
+        workload_violation = float(
+            np.sum(np.maximum(self.server_workload - self.server_workload_cap, 0.0))
+        )
+        load_ratio = self.server_workload / np.maximum(self.server_workload_cap, 1e-6)
+        load_balance_penalty = float(np.std(load_ratio))
+
+        avg_delay = weighted_delay / total_requests
+        avg_quality = weighted_quality / total_requests
+        avg_cost = weighted_cost / total_requests
+        avg_experience = experience_sum / total_requests
+        failed_rate = failed_requests / total_requests
+        delay_violation_rate = late_requests / total_requests
+        llm_reuse_rate = max(0.0, 1.0 - deployment_count / total_requests)
+
+        reward = (
+            10.0 * avg_experience
+            - 2.0 * avg_delay
+            - 1.0 * avg_cost
+            - 5.0 * failed_rate
+            - 2.0 * delay_violation_rate
+            - 3.0 * self._normalize_memory_violation(memory_violation)
+            - 3.0 * self._normalize_workload_violation(workload_violation)
+            - 1.0 * load_balance_penalty
+            - 0.1 * deployment_cost
+            - 0.05 * eviction_count
         )
 
-        # === 7. 构造下一状态：[lambda, R, Fc] 重新采样，尾部带上当前 D_mem/D_in/W_load（归一化） ===
-        base_high = np.array(
+        self._update_average_delay(avg_delay)
+
+        self.R_ready = self._sample_requests()
+        self._sample_request_profile()
+        self.R_wireless = float(self.np_random.uniform(self.R_rl_low, self.R_rl_high))
+        self._update_server_transmission_rates()
+        self.state = self._build_observation()
+
+        info = {
+            "average_delay": self.average_delay,
+            "step_delay": avg_delay,
+            "average_quality": avg_quality,
+            "average_cost": avg_cost,
+            "average_user_experience": avg_experience,
+            "success_rate": 1.0 - failed_rate,
+            "delay_violation_rate": delay_violation_rate,
+            "memory_violation": memory_violation,
+            "workload_violation": workload_violation,
+            "load_balance_penalty": load_balance_penalty,
+            "deployment_count": deployment_count,
+            "eviction_count": eviction_count,
+            "deployment_cost": deployment_cost,
+            "llm_reuse_rate": llm_reuse_rate,
+        }
+        return self.state.copy(), float(reward), False, False, info
+
+    def _load_llm_parameters(self):
+        project_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+        )
+        csv_path = os.path.join(project_root, "dataset", "model_param.csv")
+
+        rows = []
+        if os.path.exists(csv_path):
+            with open(csv_path, "r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+
+        for i in range(self.num_llm):
+            if i < len(rows):
+                row = rows[i]
+                self.llm_names[i] = row.get("model", self.llm_names[i])
+                self.llm_mem_demand[i] = self._read_float(row, "memory_fp16_gb", 10.0)
+                self.llm_hidden_size[i] = self._read_float(row, "hidden_size", 4096.0)
+                self.llm_num_layers[i] = self._read_float(row, "num_hidden_layers", 32.0)
+                self.llm_num_attention_heads[i] = self._read_float(
+                    row, "num_attention_heads", 32.0
+                )
+                self.llm_vocab_size[i] = self._read_float(row, "vocab_size", 32000.0)
+                raw_speed = self._read_float(row, "intermediate_size", 1.0)
+                self.llm_speed[i] = max(raw_speed, 1.0)
+                quality_vec = self._read_vector(row.get("llm_acc", ""), self.num_queue)
+                price_vec = self._read_vector(row.get("llm_price", ""), self.num_queue)
+                if quality_vec is None:
+                    quality_vec = np.full(self.num_queue, 6.0, dtype=np.float32)
+                if price_vec is None:
+                    price_vec = self._derive_price_vector(
+                        self.llm_mem_demand[i], self.llm_speed[i], quality_vec
+                    )
+                self.llm_quality[i] = np.clip(quality_vec / 10.0, 0.0, 1.0)
+                self.llm_price[i] = np.clip(price_vec, 0.0, None)
+            else:
+                scale = 1.0 + 0.08 * i
+                self.llm_mem_demand[i] = 8.0 * scale
+                self.llm_hidden_size[i] = 4096.0 * scale
+                self.llm_num_layers[i] = 32.0
+                self.llm_num_attention_heads[i] = 32.0
+                self.llm_vocab_size[i] = 32000.0
+                self.llm_speed[i] = 4096.0 * scale
+                quality_vec = np.full(self.num_queue, min(0.95, 0.55 + 0.03 * i))
+                self.llm_quality[i] = quality_vec
+                self.llm_price[i] = 0.02 + 0.005 * i
+
+        max_speed = float(np.max(self.llm_speed))
+        if max_speed > 0:
+            self.llm_speed = self.llm_speed / max_speed
+        self.llm_speed = np.clip(self.llm_speed, 0.05, 1.0)
+
+        max_price = float(np.max(self.llm_price))
+        if max_price > 0:
+            self.llm_price = self.llm_price / max_price
+
+    def _update_server_transmission_rates(self):
+        base_rate = float(self.R_wireless)
+        self.server_transmission_rate = np.clip(
+            base_rate * self.server_link_factor,
+            self.R_rl_low,
+            self.R_rl_high * float(np.max(self.server_link_factor)),
+        ).astype(np.float32)
+
+    def _build_observation(self):
+        obs = np.concatenate(
             [
-                *([self.lambda_high] * self.num_queue),
-                self.R_rl_high,
-                self.Fc_high,
-            ],
-            dtype=np.float32,
+                np.clip(self.R_ready / self.request_cap, 0.0, 1.0),
+                np.array(
+                    [
+                        (self.R_wireless - self.R_rl_low)
+                        / max(self.R_rl_high - self.R_rl_low, 1e-6)
+                    ],
+                    dtype=np.float32,
+                ),
+                np.clip(
+                    self.server_transmission_rate
+                    / max(self.R_rl_high * float(np.max(self.server_link_factor)), 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.tau_max / np.maximum(self.base_tau_max * 1.5, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.task_data_size
+                    / np.maximum(self.base_task_data_size * 1.8, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.task_input_tokens
+                    / np.maximum(self.base_task_input_tokens * 1.8, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.task_output_tokens
+                    / np.maximum(self.base_task_output_tokens * 1.8, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.server_data_mem_available
+                    / np.maximum(self.server_data_mem_cap, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.server_llm_mem_available
+                    / np.maximum(self.server_llm_mem_cap, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    self.server_workload / np.maximum(self.server_workload_cap, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                self.L.reshape(-1).astype(np.float32),
+                np.clip(
+                    self.llm_mem_demand
+                    / max(float(np.max(self.llm_mem_demand)), 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(self.llm_speed, 0.0, 1.0),
+                np.clip(np.mean(self.llm_quality, axis=1), 0.0, 1.0),
+                np.clip(np.mean(self.llm_price, axis=1), 0.0, 1.0),
+            ]
+        ).astype(np.float32)
+        return obs
+
+    def _sample_requests(self):
+        requests = self.np_random.uniform(
+            self.lambda_low, self.lambda_high, size=(self.num_queue,)
         )
-        base_low = np.array(
-            [
-                *([self.lambda_low] * self.num_queue),
-                self.R_rl_low,
-                self.Fc_low,
-            ],
-            dtype=np.float32,
+        return np.round(requests).astype(np.float32)
+
+    def _sample_request_profile(self):
+        self.tau_max = self._jitter_positive(
+            self.base_tau_max, self.tolerance_jitter, min_scale=0.6, max_scale=1.5
         )
-        base_state = self.np_random.uniform(
-            low=base_low, high=base_high, size=(self.num_queue + 2,)
+        self.task_data_size = self._jitter_positive(
+            self.base_task_data_size, self.data_size_jitter, min_scale=0.5, max_scale=1.8
         )
-        base_state[0 : self.num_queue] = np.round(base_state[0 : self.num_queue])
+        self.task_input_tokens = np.round(
+            self._jitter_positive(
+                self.base_task_input_tokens,
+                self.input_token_jitter,
+                min_scale=0.4,
+                max_scale=1.8,
+            )
+        ).astype(np.float32)
+        self.task_output_tokens = np.round(
+            self._jitter_positive(
+                self.base_task_output_tokens,
+                self.output_token_jitter,
+                min_scale=0.4,
+                max_scale=1.8,
+            )
+        ).astype(np.float32)
+        self.task_token_demand = self.task_input_tokens + self.task_output_tokens
 
-        # 服务器侧状态按容量归一化到 [0,1]
-        d_mem_norm = np.clip(
-            self.D_mem / np.maximum(self.server_mem, 1e-6), 0.0, 1.0
+    def _jitter_positive(self, base_values, jitter, min_scale, max_scale):
+        scale = self.np_random.lognormal(
+            mean=0.0, sigma=float(jitter), size=base_values.shape
         )
-        d_in_norm = np.clip(
-            self.D_in / np.maximum(self.server_mem, 1e-6), 0.0, 1.0
+        scale = np.clip(scale, min_scale, max_scale)
+        return (base_values * scale).astype(np.float32)
+
+    def _decode_action(self, action):
+        action = np.clip(action, 0.0, 0.999999).reshape(self.num_queue, 2)
+        server_idx = np.floor(action[:, 0] * self.num_server).astype(np.int32)
+        llm_idx = np.floor(action[:, 1] * self.num_llm).astype(np.int32)
+        server_idx = np.clip(server_idx, 0, self.num_server - 1)
+        llm_idx = np.clip(llm_idx, 0, self.num_llm - 1)
+        return server_idx, llm_idx
+
+    def _ensure_llm_deployed(self, server, llm):
+        if self.L[server, llm] >= 0.5:
+            return True, 0.0, 0.0, 0.0
+
+        mem_need = float(self.llm_mem_demand[llm])
+        evicted = 0.0
+        if self.server_llm_mem_available[server] < mem_need:
+            evicted = self._evict_llms_for_memory(server, mem_need)
+
+        if self.server_llm_mem_available[server] >= mem_need:
+            self.L[server, llm] = 1.0
+            self.server_llm_mem_available[server] -= mem_need
+            return True, self._deployment_cost(llm), evicted, 0.0
+
+        violation = mem_need - float(self.server_llm_mem_available[server])
+        return False, 0.0, evicted, violation
+
+    def _evict_llms_for_memory(self, server, mem_need):
+        evicted = 0.0
+        deployed = np.flatnonzero(self.L[server] >= 0.5)
+        if deployed.size == 0:
+            return evicted
+
+        order = deployed[np.argsort(self.llm_last_used[server, deployed])]
+        for old_llm in order:
+            if self.server_llm_mem_available[server] >= mem_need:
+                break
+            self.L[server, old_llm] = 0.0
+            self.llm_last_used[server, old_llm] = 0.0
+            self.server_llm_mem_available[server] += self.llm_mem_demand[old_llm]
+            evicted += 1.0
+        return evicted
+
+    def _estimate_delay(self, task_id, server, llm):
+        req_count = float(self.R_ready[task_id])
+        s1 = float(self.task_input_tokens[task_id])
+        s2 = float(self.task_output_tokens[task_id])
+        hidden_size = float(self.llm_hidden_size[llm])
+        num_layers = float(self.llm_num_layers[llm])
+        vocab_size = float(self.llm_vocab_size[llm])
+        attention_heads = max(float(self.llm_num_attention_heads[llm]), 1.0)
+        n_max = max(float(self.n_max), 1.0)
+
+        # T_llm = max(F_token / V_peak, D_token / BM_mem)
+        f_encoder = (num_layers / n_max) * (
+            self.alpha1 * hidden_size * n_max ** 2
+            + self.alpha2 * hidden_size * n_max
+        ) + s1 * vocab_size * hidden_size
+
+        decoder_sum = (
+            self.beta1 * hidden_size ** 2 * s2 * (s2 + 1.0) / 2.0
+            + self.beta2 * hidden_size * s2 * (s2 + 1.0) * (2.0 * s2 + 1.0) / 6.0
+            + self.beta3 * hidden_size * s2 * (s2 + 1.0) / 2.0
         )
-        w_load_norm = np.clip(
-            self.W_load / np.maximum(self.server_workload_cap, 1e-6), 0.0, 1.0
-        )
-        tail_state = np.concatenate([d_mem_norm, d_in_norm, w_load_norm], axis=0)
-        self.state = np.concatenate([base_state, tail_state], axis=0)
+        f_decoder = (s1 / n_max) * num_layers * decoder_sum + (
+            s1 / n_max
+        ) * hidden_size * vocab_size
+        f_token = f_encoder + f_decoder
 
-        return (
-            np.array(self.state, dtype=np.float32),
-            reward,
-            False,
-            False,
-            {
-                "average_delay": self.average_delay,
-                "mem_violation": mem_violation,
-                "work_violation": work_violation,
-                "delay_violation": delay_violation,
-                "satisfaction": avg_satisfaction,
-            },
+        d_token = num_layers * (
+            self.alpha1 * hidden_size ** 2
+            + (
+                self.beta1 * self.attention_bytes * s1 * hidden_size
+                + self.beta2 * self.attention_bytes * s1 * attention_heads
+            )
+            + self.memory_access_lambda * self.attention_bytes * (s1 + s2) * hidden_size
         )
 
-    def _compute_llm_adjusted_delays(self, base_delays, llm_idx):
-        """根据所选 LLM 的处理速率，对 MEC 基准时延做加权调整。
+        v_peak = max(float(self.server_peak_compute[server]), 1e-6)
+        bm_mem = max(float(self.server_mem_bandwidth[server]), 1e-6)
+        t_llm = max(f_token / v_peak, d_token / bm_mem)
+        selected_rate = max(float(self.server_transmission_rate[server]), 1e-6)
+        transmission_delay = float(self.task_data_size[task_id]) * 8.0 / max(
+            selected_rate, 1e-6
+        )
 
-        输入：
-            base_delays: 长度为 num_queue 的列表/数组，表示每类请求在 MEC 下的基准总时延
-            llm_idx:      长度为 num_queue 的数组，第 k 类请求所选的 LLM 索引
+        request_mem = req_count * float(self.task_data_size[task_id])
+        model_mem = float(self.llm_mem_demand[llm])
+        server_capacity = max(float(self.server_workload_cap[server]), 1e-6)
+        server_load = max(float(self.server_workload[server]), 0.0)
+        effective_compute = v_peak * max(0.05, 1.0 - server_load / server_capacity)
+        resource_delay = (request_mem + model_mem) / max(effective_compute / 1e9, 1e-6)
+        service_delay = max(t_llm, resource_delay)
+        queue_delay = self._estimate_queue_delay(req_count, service_delay, server)
 
-        输出：
-            delays:       调整后的每类请求总时延（列表）
-        """
-        delays = []
-        if np.max(self.llm_token_rate) > 0:
-            norm_rates = self.llm_token_rate / np.max(self.llm_token_rate)
-        else:
-            norm_rates = np.ones_like(self.llm_token_rate, dtype=np.float32)
+        return transmission_delay + service_delay + queue_delay
 
-        for k in range(self.num_queue):
-            idx = llm_idx[k]
-            rate = norm_rates[idx] if 0 <= idx < self.num_llm else 1.0
-            speed_factor = 0.5 + 0.5 * rate  # ∈ (0.5,1]
-            delays.append(base_delays[k] / speed_factor)
+    def _estimate_queue_delay(self, req_count, service_delay, server):
+        concurrent_capacity = max(float(self.llm_max_concurrency), 1.0)
+        server_load_ratio = float(
+            self.server_workload[server] / max(self.server_workload_cap[server], 1e-6)
+        )
+        arrival_pressure = req_count / max(concurrent_capacity, 1.0)
+        utilization = min(
+            self.queue_safety_cap,
+            max(0.0, server_load_ratio) + arrival_pressure * service_delay,
+        )
+        return service_delay * utilization / max(concurrent_capacity * (1.0 - utilization), 1e-6)
 
-        return delays
+    def _deployment_cost(self, llm):
+        return float(0.01 * self.llm_mem_demand[llm] + 0.05 * np.mean(self.llm_price[llm]))
 
-    def _compute_constraint_violations(self, lambda_t, server_idx, llm_idx, delays):
-        """计算本时隙内各类约束的违约量，并更新相关状态。
+    def _normalize_memory_violation(self, violation):
+        cap = float(np.sum(self.server_data_mem_cap) + np.sum(self.server_llm_mem_cap))
+        return float(violation / max(cap, 1e-6))
 
-        - 更新：D_mem, D_in, W_load, L
-        - 返回：内存 / 负载 / 时延 / 满意度的违约度量
-        """
-        mem_violation = 0.0
-        work_violation = 0.0
-        delay_violation = 0.0
-        sat_sum = 0.0
-        sat_cnt = 0
+    def _normalize_workload_violation(self, violation):
+        cap = float(np.sum(self.server_workload_cap))
+        return float(violation / max(cap, 1e-6))
 
-        # 本时隙的工作负载重新累计
-        self.W_load[:] = 0.0
-
-        for k in range(self.num_queue):
-            s = server_idx[k]
-            i = llm_idx[k]
-
-            if 0 <= s < self.num_server and 0 <= i < self.num_llm:
-                # LLM 首次在服务器 s 上部署，占用显存
-                if self.L[s, i] < 0.5:
-                    self.L[s, i] = 1.0
-                    self.D_in[s] += self.llm_mem_demand[i]
-
-                # 外存占用：按数据量 * 到达率近似
-                self.D_mem[s] += self.task_info[k][1] * lambda_t[k]
-
-                # 工作负载：按到达率 * 计算量近似
-                self.W_load[s] += lambda_t[k] * self.task_info[k][2]
-
-                # 时延约束：若超过最大容忍时间则视为违约
-                tau_max = self.task_info[k][0]
-                delay_violation += max(0.0, delays[k] - tau_max)
-
-                # 用户满意度：使用该 LLM 的平均准确率作为满意度得分
-                acc_vec = self.llm_acc[i]
-                sat_k = float(np.mean(acc_vec))
-                sat_sum += sat_k
-                sat_cnt += 1
-
-        for s in range(self.num_server):
-            mem_violation += max(0.0, self.D_mem[s] - self.server_mem[s])
-            work_violation += max(0.0, self.W_load[s] - self.server_workload_cap[s])
-
-        avg_satisfaction = sat_sum / sat_cnt if sat_cnt > 0 else 0.0
-        sat_violation = max(0.0, self.satisfaction_min - avg_satisfaction)
-
-        return mem_violation, work_violation, delay_violation, avg_satisfaction, sat_violation
-
-    def resource_allocation(self, x_t):
-        # 算力分配算法
-        # 目标：在算力总量 Fc 下，合理分配给各类请求，使得总时延最小
-        lambda_t = [self.state[k] for k in range(self.num_queue)]
-        R_wireless = self.state[self.num_queue]
-        Fc = self.state[self.num_queue + 1]
-
-        comp_resource = [x_t[k] * self.task_info[k][2] for k in range(self.num_queue)]
-        total = 0
-        for k in range(self.num_queue):
-            total += lambda_t[k] * comp_resource[k]
-        if total != 0:
-            fc = [lambda_t[k] * comp_resource[k] * Fc / total for k in range(self.num_queue)]
-            D_t_star = self.compute_delay(x_t, fc)
-            while True:
-                D_t = D_t_star[:]
-                fc, D_t_star = self.sub_resource_allocation(x_t, fc, D_t_star)
-                if self.compute_total_time(D_t) - self.compute_total_time(D_t_star) <= 1e-3:
-                    break
-            return fc
-        else:
-            return [0 for k in range(self.num_queue)]
-
-    def sub_resource_allocation(self, x_t, fc, D_t_star):
-        lambda_t = [self.state[i] for i in range(self.num_queue)]
-        delta_D_minus = [0 for k in range(self.num_queue)]
-        delta_D_plus = [0 for k in range(self.num_queue)]
-
-        for k in range(self.num_queue):
-            fc_minus = fc[:]
-            fc_plus = fc[:]
-            fc_minus[k] -= 100
-            fc_plus[k] += 100
-            D_k_minus = 0
-            D_k_plus = 0
-
-            if fc_minus[k] > lambda_t[k] * x_t[k] * self.task_info[k][2]:
-                D_k_minus = self.compute_delay_single(x_t, fc_minus, k)
-                if D_k_minus > self.task_info[k][0]:
-                    D_k_minus = D_t_star[k]
-            else:
-                D_k_minus = D_t_star[k]
-            D_k_plus = self.compute_delay_single(x_t, fc_plus, k)
-            delta_D_minus[k] = D_k_minus - D_t_star[k]
-            delta_D_plus[k] = D_t_star[k] - D_k_plus
-
-        k_minus, k_plus = 0, 0
-        for k in range(self.num_queue):
-            if delta_D_minus[k_minus] > delta_D_minus[k]:
-                k_minus = k
-            if delta_D_plus[k_plus] < delta_D_plus[k]:
-                k_plus = k
-
-        if delta_D_plus[k_plus] > delta_D_minus[k_minus]:
-            fc[k_plus] += 100
-            fc[k_minus] -= 100
-            D_t_star = self.compute_delay(x_t, fc)
-
-        return fc, D_t_star
-
-    def compute_delay(self, x_t, fc):
-        lambda_t = [self.state[i] for i in range(self.num_queue)]
-        R_wireless = self.state[self.num_queue]
-        D_t = [0 for i in range(self.num_queue)]
-
-        for i in range(self.num_queue):
-            D_user = 0
-            if x_t[i] != 1:
-                u_user = self.Fe / (self.task_info[i][2] * (1 - x_t[i]))
-                D_user = 1 / u_user + lambda_t[i] / (2 * u_user ** 2 * (1 - lambda_t[i] / u_user))
-
-            D_trans = self.task_info[i][1] * x_t[i] / R_wireless
-
-            D_edge = 0
-            if 0 < x_t[i] < 1:
-                u_edge = fc[i] / (self.task_info[i][2] * x_t[i])
-                u_user = self.Fe / (self.task_info[i][2] * (1 - x_t[i]))
-                if u_edge >= u_user:
-                    D_edge = 1 / u_edge
-                else:
-                    D_edge = 1 / u_edge + lambda_t[i] / (2 * u_edge ** 2 * (1 - lambda_t[i] / u_edge))
-            elif x_t[i] == 0:
-                D_edge = 0
-            else:
-                u_edge = fc[i] / (self.task_info[i][2] * x_t[i])
-                D_edge = 1 / u_edge + lambda_t[i] / (2 * u_edge ** 2 * (1 - lambda_t[i] / u_edge))
-
-            D_t[i] = D_user + D_trans + D_edge
-
-        return D_t
-
-    def compute_delay_single(self, x_t, fc, k):
-        lambda_t_k = self.state[k]
-        R_wireless = self.state[self.num_queue]
-        D_t_k = 0
-
-        D_user = 0
-        if x_t[k] != 1:
-            u_user = self.Fe / (self.task_info[k][2] * (1 - x_t[k]))
-            D_user = 1 / u_user + lambda_t_k / (2 * u_user ** 2 * (1 - lambda_t_k / u_user))
-
-        D_trans = self.task_info[k][1] * x_t[k] / R_wireless
-
-        D_edge = 0
-        if 0 < x_t[k] < 1:
-            u_edge = fc[k] / (self.task_info[k][2] * x_t[k])
-            u_user = self.Fe / (self.task_info[k][2] * (1 - x_t[k]))
-            if u_edge >= u_user:
-                D_edge = 1 / u_edge
-            else:
-                D_edge = 1 / u_edge + lambda_t_k / (2 * u_edge ** 2 * (1 - lambda_t_k / u_edge))
-        elif x_t[k] == 0:
-            D_edge = 0
-        else:
-            u_edge = fc[k] / (self.task_info[k][2] * x_t[k])
-            D_edge = 1 / u_edge + lambda_t_k / (2 * u_edge ** 2 * (1 - lambda_t_k / u_edge))
-
-        D_t_k = D_user + D_trans + D_edge
-        return D_t_k
-
-    def compute_total_time(self, D_t):
-        total = 0
-        for k in range(self.num_queue):
-            total += D_t[k]
-        return total
-
-    def compute_average(self, D_t):
+    def _update_average_delay(self, delay):
         self.average_count += 1.0
         self.average_delay = (
-            (self.average_count - 1) / self.average_count
-        ) * self.average_delay + D_t / self.average_count
+            (self.average_count - 1.0) / self.average_count
+        ) * self.average_delay + delay / self.average_count
 
+    @staticmethod
+    def _read_float(row, key, default):
+        try:
+            value = row.get(key, "")
+            if value == "":
+                return float(default)
+            return float(value)
+        except (TypeError, ValueError):
+            return float(default)
+
+    @staticmethod
+    def _read_vector(raw, expected_len):
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            values = np.array(ast.literal_eval(str(raw)), dtype=np.float32).reshape(-1)
+        except (SyntaxError, ValueError):
+            return None
+        if values.size == 0:
+            return None
+        if values.size < expected_len:
+            values = np.pad(values, (0, expected_len - values.size), mode="edge")
+        return values[:expected_len].astype(np.float32)
+
+    @staticmethod
+    def _derive_price_vector(mem_demand, speed, quality_vec):
+        quality = np.array(quality_vec, dtype=np.float32) / 10.0
+        base = 0.02 + 0.001 * float(mem_demand) + 0.000001 * float(speed)
+        return base * (0.8 + 0.4 * quality)
