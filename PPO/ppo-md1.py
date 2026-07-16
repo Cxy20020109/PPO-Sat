@@ -2,6 +2,7 @@ import os
 import random
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 import gymnasium as gym
 import numpy as np
@@ -34,7 +35,7 @@ class Args:
     wandb_project_name: str = "cleanRL"
     """the wandb's project name"""
     """上传到W&B的项目的名称"""
-    wandb_entity: str = None
+    wandb_entity: Optional[str] = None
     """the entity (team) of wandb's project"""
     """W&B团队名称"""
     capture_video: bool = False
@@ -51,77 +52,85 @@ class Args:
     """上传到hugging face使用的名称"""
 
     # Algorithm specific arguments
+    # 具体使用的环境ID
     env_id: str = 'gym_md1/MD1Model-v0'
-    """the id of the environment"""
-    """使用的env的id"""
+    trace_path: str = ""
+    """normalized Alibaba trace workload CSV; empty means random workload"""
+    trace_loop: bool = True
+    """whether to loop trace replay after reaching the last slot"""
+    trace_random_start: bool = True
+    """whether each episode starts from a random trace slot"""
+    trace_request_scale: float = 1.0
+    """multiply trace request counts before feeding the environment"""
+    delay_log_path: str = ""
+    """CSV path for MD1JointEnv delay component records; empty disables logging"""
+    # 总训练步数
     total_timesteps: int = 300000
-    """total timesteps of the experiments"""
-    """整个实验一共要跑多少轮"""
+    # Adam 优化器学习率
     learning_rate: float = 3e-4
-    """the learning rate of the optimizer"""
-    """学习率，初始3e-4，在adam中使用了学习率衰减"""
+    # 并行环境数量
     num_envs: int = 1
-    """the number of parallel game environments"""
-    """构造的矢量环境的个数"""
+    # 每个环境每次采样的步数
     num_steps: int = 2048
-    """the number of steps to run in each environment per policy rollout"""
-    """每次policy rollout需要收集多少数据(跑多少步)"""
+    # 学习衰减率
     anneal_lr: bool = True
-    """Toggle learning rate annealing for policy and value networks"""
-    """学习率衰减"""
+    # 折扣因子
     gamma: float = 0.99
-    """the discount factor gamma"""
-    """γ"""
+    # GAE的系数
     gae_lambda: float = 0.95
-    """the lambda for the general advantage estimation"""
-    """GAE的系数"""
+    # PPO算法的超参数
     num_minibatches: int = 32
-    """the number of mini-batches"""
-    """使用多少个mini batch数"""
     update_epochs: int = 10
-    """the K epochs to update the policy"""
-    """多少轮更新一次策略"""
+    # 优势函数正则化
     norm_adv: bool = True
-    """Toggles advantages normalization"""
-    """优势是否正则化"""
+    # 剪裁clip系数
     clip_coef: float = 0.2
-    """the surrogate clipping coefficient"""
-    """clip系数"""
+    # 剪裁价值函数
     clip_vloss: bool = True
-    """Toggles whether or not to use a clipped loss for the value function, as per the paper."""
-    """对于 value function进行裁剪"""
-    ent_coef: float = 0.0
-    """coefficient of the entropy"""
-    """熵系数"""
+    # 熵奖励系数。越大越鼓励搜索
+    ent_coef: float = 0.5
+    # 价值函数损失权重
     vf_coef: float = 0.5
-    """coefficient of the value function"""
-    """value function系数"""
+    # 梯度裁剪阈值，防止梯度爆炸。
     max_grad_norm: float = 0.5
-    """the maximum norm for the gradient clipping"""
-    """梯度裁剪的最大范数"""
-    target_kl: float = None
-    """the target KL divergence threshold"""
-    """目标KL散度阈值"""
+    # 目标KL散度阈值
+    target_kl: Optional[float] = None
 
-    # to be filled in runtime
+    # 运行时参数
     batch_size: int = 0
-    """the batch size (computed in runtime)"""
-    """2048"""
     minibatch_size: int = 0
-    """the mini-batch size (computed in runtime)"""
-    """64"""
+    # 迭代轮次
     num_iterations: int = 0
-    """the number of iterations (computed in runtime)"""
-    """1M / 2048 = 488"""
 
-
-def make_env(env_id, idx, capture_video, run_name, gamma):
+# 创建环境
+def make_env(
+    env_id,
+    idx,
+    capture_video,
+    run_name,
+    gamma,
+    trace_path="",
+    trace_loop=True,
+    trace_random_start=True,
+    trace_request_scale=1.0,
+    delay_log_path="",
+):
     def thunk():
+        env_kwargs = {}
+        if trace_path:
+            env_kwargs = {
+                "trace_path": trace_path,
+                "trace_loop": trace_loop,
+                "trace_random_start": trace_random_start,
+                "trace_request_scale": trace_request_scale,
+            }
+        if delay_log_path:
+            env_kwargs["delay_log_path"] = delay_log_path
         if capture_video and idx == 0:
-            env = gym.make(env_id, render_mode="rgb_array")
+            env = gym.make(env_id, render_mode="rgb_array", **env_kwargs)
             env = gym.wrappers.RecordVideo(env, f"videos/{run_name}")
         else:
-            env = gym.make(env_id)
+            env = gym.make(env_id, **env_kwargs)
         env = gym.wrappers.FlattenObservation(env)  # deal with dm_control's Dict observation space
         env = gym.wrappers.RecordEpisodeStatistics(env)
         env = gym.wrappers.ClipAction(env)
@@ -132,6 +141,26 @@ def make_env(env_id, idx, capture_video, run_name, gamma):
         return env
 
     return thunk
+
+
+TASK_METRIC_KEYS = [
+    "average_delay",
+    "step_delay",
+    "average_quality",
+    "average_cost",
+    "average_satisfaction",
+    "average_delay_score",
+    "average_user_experience",
+    "success_rate",
+    "delay_violation_rate",
+    "memory_violation",
+    "workload_violation",
+    "load_balance_penalty",
+    "deployment_count",
+    "eviction_count",
+    "deployment_cost",
+    "llm_reuse_rate",
+]
 
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
@@ -183,7 +212,9 @@ if __name__ == "__main__":
     args.batch_size = int(args.num_envs * args.num_steps) # 2048
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size #迭代轮次
-    run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}" #运行名称，包含环境id、实验名称、种子和当前时间戳
+    env_name = args.env_id.split("/")[-1]
+    start_time = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    run_name = f"{env_name}__{start_time}"
     if args.track:
         import wandb
 
@@ -212,7 +243,21 @@ if __name__ == "__main__":
 
     # 构造并行环境
     envs = gym.vector.SyncVectorEnv(
-        [make_env(args.env_id, i, args.capture_video, run_name, args.gamma) for i in range(args.num_envs)]
+        [
+            make_env(
+                args.env_id,
+                i,
+                args.capture_video,
+                run_name,
+                args.gamma,
+                args.trace_path,
+                args.trace_loop,
+                args.trace_random_start,
+                args.trace_request_scale,
+                args.delay_log_path,
+            )
+            for i in range(args.num_envs)
+        ]
     )
     assert isinstance(envs.single_action_space, gym.spaces.Box), "only continuous action space is supported"
 
@@ -268,12 +313,11 @@ if __name__ == "__main__":
                         print(f"global_step={global_step}, episodic_return={info['episode']['r']}")
                         writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
                         writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
+                    for metric_key in TASK_METRIC_KEYS:
+                        if info and metric_key in info:
+                            writer.add_scalar(f"charts/{metric_key}", info[metric_key], global_step)
                     if info and "average_delay" in info:
                         print(f"global_step={global_step}, average_delay={info['average_delay']}")
-                        writer.add_scalar("charts/average_delay", info['average_delay'], global_step)
-                    if info and "average_energy_cons" in info:
-                        print(f"global_step={global_step}, average_energy_cons={info['average_energy_cons']}")
-                        writer.add_scalar("charts/average_energy_cons", info['average_energy_cons'], global_step)
                 print(f'action = {action}')
 
 
@@ -387,7 +431,7 @@ if __name__ == "__main__":
         from cleanrl_utils.evals.ppo_eval import evaluate
 
         # 调用评估函数
-        episodic_returns = evaluate(
+        episodic_returns, episodic_metrics = evaluate(
             model_path,
             make_env,
             args.env_id,
@@ -397,9 +441,18 @@ if __name__ == "__main__":
             device=device,
             capture_video=False,
             gamma=args.gamma,
+            trace_path=args.trace_path,
+            trace_loop=args.trace_loop,
+            trace_random_start=False,
+            trace_request_scale=args.trace_request_scale,
+            delay_log_path=args.delay_log_path,
+            eval_output_dir=f"runs/{run_name}",
         )
         for idx, episodic_return in enumerate(episodic_returns):
             writer.add_scalar("eval/episodic_return", episodic_return, idx)
+        for metric_key, metric_values in episodic_metrics.items():
+            for idx, metric_value in enumerate(metric_values):
+                writer.add_scalar(f"eval/{metric_key}", metric_value, idx)
 
         if args.upload_model:
             from cleanrl_utils.huggingface import push_to_hub

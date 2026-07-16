@@ -7,16 +7,40 @@ import gymnasium as gym
 import gymnasium.spaces as spaces
 import numpy as np
 
+try:
+    from gym_md1.envs.trace_workload import TraceWorkloadProvider
+except ImportError:
+    from trace_workload import TraceWorkloadProvider
+
 
 class MD1JointEnv(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self, render_mode=None, num_queue=8, num_llm=10, num_server=3):
+    def __init__(
+        self,
+        render_mode=None,
+        num_queue=8,
+        num_llm=10,
+        num_server=3,
+        trace_path=None,
+        trace_loop=True,
+        trace_random_start=True,
+        trace_slot_seconds=None,
+        trace_request_scale=1.0,
+        delay_log_path=None,
+    ):
         self.render_mode = render_mode
         self.num_queue = int(num_queue)
         self.num_llm = int(num_llm)
         self.num_server = int(num_server)
+        self.trace_path = trace_path
+        self.trace_loop = bool(trace_loop)
+        self.trace_random_start = bool(trace_random_start)
+        self.trace_request_scale = float(trace_request_scale)
+        self.delay_log_path = None
+        self.delay_log_header_written = False
+        self.set_delay_log_path(delay_log_path)
 
         self.time_slot = 600 #请求时间片
         self.lambda_low = 15 #请求到达率下限
@@ -99,6 +123,11 @@ class MD1JointEnv(gym.Env):
         self.input_token_jitter = 0.40
         self.output_token_jitter = 0.45
         self.tolerance_jitter = 0.25
+        self.trace_provider = self._build_trace_provider(trace_slot_seconds)
+        if self.trace_provider is not None:
+            self.request_cap = max(
+                self.request_cap, float(self.trace_provider.max_request_count)
+            )
 
         # 这里定义LLM参数，包括内存需求、处理速度、质量和价格等
         self.llm_names = [f"llm_{i}" for i in range(self.num_llm)]
@@ -111,6 +140,9 @@ class MD1JointEnv(gym.Env):
         self.llm_num_attention_heads = np.full(self.num_llm, 32.0, dtype=np.float32)
         self.llm_vocab_size = np.full(self.num_llm, 32000.0, dtype=np.float32)
         self._load_llm_parameters()
+        self.user_satisfaction_matrices = self._load_user_satisfaction_matrices()
+        self.current_user_index = 0
+        self.current_user_satisfaction = self.user_satisfaction_matrices[0].copy()
 
         # 动态状态变量的初始化，包括每种请求的数量、无线传输速率、服务器资源可用情况、服务器负载和LLM部署状态等
         self.R_ready = np.zeros(self.num_queue, dtype=np.float32)
@@ -143,6 +175,7 @@ class MD1JointEnv(gym.Env):
             + self.num_llm
             + self.num_llm
             + self.num_llm
+            + 36
         )
         # PPO能看到的状态空间
         self.observation_space = spaces.Box(
@@ -164,8 +197,8 @@ class MD1JointEnv(gym.Env):
     def reset(self, seed=None, options=None):
         # 在每个episode开始时，环境会被重置到初始状态。这里我们重新采样用户请求数量和无线传输速率，
         super().reset(seed=seed)
-        self.R_ready = self._sample_requests()
-        self._sample_request_profile()
+        if self.trace_provider is not None:
+            self.trace_provider.reset(rng=self.np_random)
         # 随机产生每类请求的数量，范围在lambda_low和lambda_high之间，模拟不同的负载情况
         self.R_wireless = float(self.np_random.uniform(self.R_rl_low, self.R_rl_high))
         self._update_server_transmission_rates()
@@ -182,7 +215,14 @@ class MD1JointEnv(gym.Env):
         self.average_delay = 0.0
         self.last_server_choice[:] = 0
         self.last_llm_choice[:] = 0
+        self.current_user_index = int(
+            self.np_random.integers(0, len(self.user_satisfaction_matrices))
+        )
+        self.current_user_satisfaction = self.user_satisfaction_matrices[
+            self.current_user_index
+        ].copy()
 
+        self._advance_workload()
         self.state = self._build_observation()
         return self.state.copy(), {}
 
@@ -210,6 +250,8 @@ class MD1JointEnv(gym.Env):
         weighted_delay = 0.0
         weighted_quality = 0.0
         weighted_cost = 0.0
+        weighted_satisfaction = 0.0
+        weighted_delay_score = 0.0
         experience_sum = 0.0
         failed_requests = 0.0
         late_requests = 0.0
@@ -217,6 +259,8 @@ class MD1JointEnv(gym.Env):
         deployment_cost = 0.0
         eviction_count = 0.0
         memory_violation = 0.0
+        decision_records = []
+        delay_records = []
 
         for task_id in range(self.num_queue):
             req_count = float(self.R_ready[task_id])
@@ -234,6 +278,30 @@ class MD1JointEnv(gym.Env):
             memory_violation += violation
             if not deployed:
                 failed_requests += req_count
+                decision_records.append(
+                    {
+                        "time_index": int(self.time_index),
+                        "task_id": int(task_id),
+                        "task_name": self.task_names[task_id],
+                        "request_count": req_count,
+                        "server": server,
+                        "llm": llm,
+                        "llm_name": self.llm_names[llm],
+                        "deployed": 0,
+                        "delay": np.nan,
+                        "tau_max": float(self.tau_max[task_id]),
+                        "delay_violation": np.nan,
+                        "quality": np.nan,
+                        "cost": np.nan,
+                        "price_level": np.nan,
+                        "acc_level": np.nan,
+                        "satisfaction": np.nan,
+                        "delay_score": np.nan,
+                        "deploy_cost": float(deploy_cost),
+                        "evicted_count": float(evicted),
+                        "memory_violation": float(violation),
+                    }
+                )
                 continue
             if deploy_cost > 0.0:
                 deployment_count += 1.0
@@ -243,19 +311,64 @@ class MD1JointEnv(gym.Env):
             token_load = req_count * float(self.task_token_demand[task_id])
             self.server_workload[server] += token_load
 
-            delay = self._estimate_delay(task_id, server, llm)
+            delay_components = self._estimate_delay_components(task_id, server, llm)
+            delay = delay_components["total_delay"]
             quality = float(self.llm_quality[llm, task_id])
             price = float(self.llm_price[llm, task_id])
             delay_score = max(0.0, 1.0 - delay / max(float(self.tau_max[task_id]), 1e-6))
-            experience = quality * delay_score
+            price_level = self._price_to_price_level(price)
+            acc_level = self._quality_to_acc_level(quality)
+            satisfaction = self._lookup_satisfaction(price_level, acc_level)
+            experience = satisfaction
 
             weighted_delay += req_count * delay
             weighted_quality += req_count * quality
             weighted_cost += req_count * price
+            weighted_satisfaction += req_count * satisfaction
+            weighted_delay_score += req_count * delay_score
             experience_sum += req_count * experience
 
             if delay > float(self.tau_max[task_id]):
                 late_requests += req_count
+            decision_records.append(
+                {
+                    "time_index": int(self.time_index),
+                    "task_id": int(task_id),
+                    "task_name": self.task_names[task_id],
+                    "request_count": req_count,
+                    "server": server,
+                    "llm": llm,
+                    "llm_name": self.llm_names[llm],
+                    "deployed": 1,
+                    "delay": float(delay),
+                    "tau_max": float(self.tau_max[task_id]),
+                    "delay_violation": int(delay > float(self.tau_max[task_id])),
+                    "quality": quality,
+                    "cost": price,
+                    "price_level": int(price_level),
+                    "acc_level": int(acc_level),
+                    "satisfaction": float(satisfaction),
+                    "delay_score": float(delay_score),
+                    "deploy_cost": float(deploy_cost),
+                    "evicted_count": float(evicted),
+                    "memory_violation": float(violation),
+                    "transmission_delay": delay_components["transmission_delay"],
+                    "llm_compute_delay": delay_components["llm_compute_delay"],
+                    "resource_delay": delay_components["resource_delay"],
+                    "service_delay": delay_components["service_delay"],
+                    "queue_delay": delay_components["queue_delay"],
+                }
+            )
+            delay_records.append(
+                self._build_delay_log_record(
+                    task_id=task_id,
+                    server=server,
+                    llm=llm,
+                    req_count=req_count,
+                    delay_components=delay_components,
+                    delay_violation=int(delay > float(self.tau_max[task_id])),
+                )
+            )
 
         self.server_data_mem_available = np.maximum(
             self.server_data_mem_cap - data_used, 0.0
@@ -274,13 +387,15 @@ class MD1JointEnv(gym.Env):
         avg_delay = weighted_delay / total_requests
         avg_quality = weighted_quality / total_requests
         avg_cost = weighted_cost / total_requests
+        avg_satisfaction = weighted_satisfaction / total_requests
+        avg_delay_score = weighted_delay_score / total_requests
         avg_experience = experience_sum / total_requests
         failed_rate = failed_requests / total_requests
         delay_violation_rate = late_requests / total_requests
         llm_reuse_rate = max(0.0, 1.0 - deployment_count / total_requests)
 
         reward = (
-            10.0 * avg_experience
+            10.0 * avg_satisfaction
             - 2.0 * avg_delay
             - 1.0 * avg_cost
             - 5.0 * failed_rate
@@ -294,10 +409,7 @@ class MD1JointEnv(gym.Env):
 
         self._update_average_delay(avg_delay)
 
-        self.R_ready = self._sample_requests()
-        self._sample_request_profile()
-        self.R_wireless = float(self.np_random.uniform(self.R_rl_low, self.R_rl_high))
-        self._update_server_transmission_rates()
+        self._advance_workload()
         self.state = self._build_observation()
 
         info = {
@@ -305,6 +417,8 @@ class MD1JointEnv(gym.Env):
             "step_delay": avg_delay,
             "average_quality": avg_quality,
             "average_cost": avg_cost,
+            "average_satisfaction": avg_satisfaction,
+            "average_delay_score": avg_delay_score,
             "average_user_experience": avg_experience,
             "success_rate": 1.0 - failed_rate,
             "delay_violation_rate": delay_violation_rate,
@@ -315,8 +429,89 @@ class MD1JointEnv(gym.Env):
             "eviction_count": eviction_count,
             "deployment_cost": deployment_cost,
             "llm_reuse_rate": llm_reuse_rate,
+            "current_user_id": self.current_user_index + 1,
+            "decision_records": decision_records,
+            "delay_records": delay_records,
+            "deployment_matrix": self.L.copy(),
         }
+        self._write_delay_records(delay_records)
         return self.state.copy(), float(reward), False, False, info
+
+    def _build_trace_provider(self, trace_slot_seconds):
+        if self.trace_path is None or str(self.trace_path).strip() == "":
+            return None
+
+        trace_path = str(self.trace_path)
+        if not os.path.isabs(trace_path):
+            project_root = os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+            )
+            candidate = os.path.join(project_root, trace_path)
+            if os.path.exists(candidate):
+                trace_path = candidate
+
+        if not os.path.exists(trace_path):
+            raise FileNotFoundError(f"trace_path does not exist: {trace_path}")
+
+        return TraceWorkloadProvider(
+            csv_path=trace_path,
+            num_queue=self.num_queue,
+            num_server=self.num_server,
+            base_tau_max=self.base_tau_max,
+            base_data_size=self.base_task_data_size,
+            base_input_tokens=self.base_task_input_tokens,
+            base_output_tokens=self.base_task_output_tokens,
+            slot_seconds=self.time_slot if trace_slot_seconds is None else trace_slot_seconds,
+            request_scale=self.trace_request_scale,
+            loop=self.trace_loop,
+            random_start=self.trace_random_start,
+        )
+
+    def _advance_workload(self):
+        if self.trace_provider is None:
+            self.R_ready = self._sample_requests()
+            self._sample_request_profile()
+            self.R_wireless = float(self.np_random.uniform(self.R_rl_low, self.R_rl_high))
+            self._update_server_transmission_rates()
+            return
+
+        workload = self.trace_provider.next()
+        self.R_ready = np.asarray(workload.requests, dtype=np.float32).copy()
+        self.tau_max = np.maximum(
+            np.asarray(workload.tau_max, dtype=np.float32), 1e-6
+        )
+        self.task_data_size = np.maximum(
+            np.asarray(workload.data_size, dtype=np.float32), 1e-6
+        )
+        self.task_input_tokens = np.maximum(
+            np.round(np.asarray(workload.input_tokens, dtype=np.float32)), 1.0
+        )
+        self.task_output_tokens = np.maximum(
+            np.round(np.asarray(workload.output_tokens, dtype=np.float32)), 1.0
+        )
+        self.task_token_demand = self.task_input_tokens + self.task_output_tokens
+
+        if workload.wireless_rate is None:
+            self.R_wireless = float(self.np_random.uniform(self.R_rl_low, self.R_rl_high))
+        else:
+            self.R_wireless = float(
+                np.clip(workload.wireless_rate, self.R_rl_low, self.R_rl_high)
+            )
+        self._update_server_transmission_rates()
+
+        if workload.server_workload is not None:
+            background_workload = np.asarray(workload.server_workload, dtype=np.float32)
+            if background_workload.size < self.num_server:
+                background_workload = np.pad(
+                    background_workload,
+                    (0, self.num_server - background_workload.size),
+                    mode="edge",
+                )
+            background_workload = background_workload[: self.num_server]
+            self.server_workload = np.maximum(
+                self.server_workload,
+                np.clip(background_workload, 0.0, None),
+            ).astype(np.float32)
 
     def _load_llm_parameters(self):
         project_root = os.path.dirname(
@@ -372,6 +567,57 @@ class MD1JointEnv(gym.Env):
         max_price = float(np.max(self.llm_price))
         if max_price > 0:
             self.llm_price = self.llm_price / max_price
+
+    def _load_user_satisfaction_matrices(self):
+        project_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+        )
+        csv_path = os.path.join(
+            project_root, "Sat", "data", "user_satisfaction_questionnaire.csv"
+        )
+
+        matrices = []
+        if os.path.exists(csv_path):
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    matrix = np.zeros((6, 6), dtype=np.float32)
+                    complete = True
+                    for price_level in range(1, 7):
+                        for acc_level in range(1, 7):
+                            key = f"P{price_level}_ACC{acc_level}"
+                            try:
+                                matrix[price_level - 1, acc_level - 1] = float(row[key])
+                            except (KeyError, TypeError, ValueError):
+                                complete = False
+                                break
+                        if not complete:
+                            break
+                    if complete:
+                        matrices.append(matrix)
+
+        if not matrices:
+            base = np.zeros((6, 6), dtype=np.float32)
+            for price_idx in range(6):
+                for acc_idx in range(6):
+                    base[price_idx, acc_idx] = np.clip(
+                        5.0 + acc_idx - price_idx, 1.0, 10.0
+                    )
+            matrices.append(base)
+
+        return np.stack(matrices).astype(np.float32)
+
+    @staticmethod
+    def _price_to_price_level(price):
+        return int(np.clip(np.floor(float(price) * 6.0), 0, 5) + 1)
+
+    @staticmethod
+    def _quality_to_acc_level(quality):
+        return int(np.clip(np.floor(float(quality) * 6.0), 0, 5) + 1)
+
+    def _lookup_satisfaction(self, price_level, acc_level):
+        value = self.current_user_satisfaction[price_level - 1, acc_level - 1]
+        return float(np.clip(value / 10.0, 0.0, 1.0))
 
     def _update_server_transmission_rates(self):
         base_rate = float(self.R_wireless)
@@ -448,6 +694,7 @@ class MD1JointEnv(gym.Env):
                 np.clip(self.llm_speed, 0.0, 1.0),
                 np.clip(np.mean(self.llm_quality, axis=1), 0.0, 1.0),
                 np.clip(np.mean(self.llm_price, axis=1), 0.0, 1.0),
+                np.clip(self.current_user_satisfaction.reshape(-1) / 10.0, 0.0, 1.0),
             ]
         ).astype(np.float32)
         return obs
@@ -531,7 +778,25 @@ class MD1JointEnv(gym.Env):
             evicted += 1.0
         return evicted
 
+    def set_delay_log_path(self, delay_log_path):
+        if delay_log_path is None or str(delay_log_path).strip() == "":
+            self.delay_log_path = None
+            self.delay_log_header_written = False
+            return
+
+        self.delay_log_path = str(delay_log_path)
+        self.delay_log_header_written = os.path.exists(self.delay_log_path) and (
+            os.path.getsize(self.delay_log_path) > 0
+        )
+
+    def disable_delay_logging(self):
+        self.delay_log_path = None
+        self.delay_log_header_written = False
+
     def _estimate_delay(self, task_id, server, llm):
+        return self._estimate_delay_components(task_id, server, llm)["total_delay"]
+
+    def _estimate_delay_components(self, task_id, server, llm):
         req_count = float(self.R_ready[task_id])
         s1 = float(self.task_input_tokens[task_id])
         s2 = float(self.task_output_tokens[task_id])
@@ -568,7 +833,9 @@ class MD1JointEnv(gym.Env):
 
         v_peak = max(float(self.server_peak_compute[server]), 1e-6)
         bm_mem = max(float(self.server_mem_bandwidth[server]), 1e-6)
-        t_llm = max(f_token / v_peak, d_token / bm_mem)
+        compute_time = f_token / v_peak
+        memory_time = d_token / bm_mem
+        t_llm = max(compute_time, memory_time)
         selected_rate = max(float(self.server_transmission_rate[server]), 1e-6)
         transmission_delay = float(self.task_data_size[task_id]) * 8.0 / max(
             selected_rate, 1e-6
@@ -583,7 +850,22 @@ class MD1JointEnv(gym.Env):
         service_delay = max(t_llm, resource_delay)
         queue_delay = self._estimate_queue_delay(req_count, service_delay, server)
 
-        return transmission_delay + service_delay + queue_delay
+        return {
+            "total_delay": float(transmission_delay + service_delay + queue_delay),
+            "transmission_delay": float(transmission_delay),
+            "service_delay": float(service_delay),
+            "queue_delay": float(queue_delay),
+            "llm_compute_delay": float(t_llm),
+            "llm_flops_delay": float(compute_time),
+            "llm_memory_delay": float(memory_time),
+            "resource_delay": float(resource_delay),
+            "f_token": float(f_token),
+            "d_token": float(d_token),
+            "effective_compute": float(effective_compute),
+            "server_load": float(server_load),
+            "server_capacity": float(server_capacity),
+            "server_transmission_rate": float(selected_rate),
+        }
 
     def _estimate_queue_delay(self, req_count, service_delay, server):
         concurrent_capacity = max(float(self.llm_max_concurrency), 1.0)
@@ -596,6 +878,63 @@ class MD1JointEnv(gym.Env):
             max(0.0, server_load_ratio) + arrival_pressure * service_delay,
         )
         return service_delay * utilization / max(concurrent_capacity * (1.0 - utilization), 1e-6)
+
+    def _build_delay_log_record(
+        self,
+        task_id,
+        server,
+        llm,
+        req_count,
+        delay_components,
+        delay_violation,
+    ):
+        return {
+            "time_index": int(self.time_index),
+            "task_id": int(task_id),
+            "task_name": self.task_names[task_id],
+            "request_count": float(req_count),
+            "server": int(server),
+            "llm": int(llm),
+            "llm_name": self.llm_names[llm],
+            "tau_max": float(self.tau_max[task_id]),
+            "delay_violation": int(delay_violation),
+            "total_delay": delay_components["total_delay"],
+            "transmission_delay": delay_components["transmission_delay"],
+            "llm_compute_delay": delay_components["llm_compute_delay"],
+            "llm_flops_delay": delay_components["llm_flops_delay"],
+            "llm_memory_delay": delay_components["llm_memory_delay"],
+            "resource_delay": delay_components["resource_delay"],
+            "service_delay": delay_components["service_delay"],
+            "queue_delay": delay_components["queue_delay"],
+            "server_transmission_rate": delay_components["server_transmission_rate"],
+            "server_load": delay_components["server_load"],
+            "server_capacity": delay_components["server_capacity"],
+            "effective_compute": delay_components["effective_compute"],
+            "task_data_size": float(self.task_data_size[task_id]),
+            "input_tokens": float(self.task_input_tokens[task_id]),
+            "output_tokens": float(self.task_output_tokens[task_id]),
+            "f_token": delay_components["f_token"],
+            "d_token": delay_components["d_token"],
+        }
+
+    def _write_delay_records(self, delay_records):
+        if self.delay_log_path is None or not delay_records:
+            return
+
+        log_dir = os.path.dirname(os.path.abspath(self.delay_log_path))
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+
+        fieldnames = list(delay_records[0].keys())
+        should_write_header = not os.path.exists(self.delay_log_path) or (
+            os.path.getsize(self.delay_log_path) == 0
+        )
+        with open(self.delay_log_path, "a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            if should_write_header:
+                writer.writeheader()
+            self.delay_log_header_written = True
+            writer.writerows(delay_records)
 
     def _deployment_cost(self, llm):
         return float(0.01 * self.llm_mem_demand[llm] + 0.05 * np.mean(self.llm_price[llm]))
